@@ -90,6 +90,21 @@ def _get(path, params=None, tries=3, timeout=30, opener=None):
     raise AlpacaError(f"Alpaca request failed on {path}: {last}")
 
 
+def utc_to_et_naive(ts):
+    """'2026-12-09T20:59:59.123Z' -> '2026-12-09T15:59:59' (US/Eastern, no offset), or None."""
+    if not ts:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        s = re.sub(r"(\.\d{6})\d+", r"\1", str(ts).replace("Z", "+00:00"))   # nanoseconds -> microseconds (Python < 3.11)
+        t = dt.datetime.fromisoformat(s)
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=dt.timezone.utc)
+        return t.astimezone(ZoneInfo("America/New_York")).replace(tzinfo=None).isoformat(timespec="seconds")
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_occ(sym):
     """'SPY261218C00700000' -> (root, date, 'C', 700.0) or None."""
     m = _OCC.match(sym or "")
@@ -122,7 +137,7 @@ def row_from_snapshot(sym, snap):
     bar = snap.get("dailyBar") or {}
     return dict(occ=sym, root=root, exp=exp, cp=cp, K=K,
                 bid=_f(q.get("bp")), ask=_f(q.get("ap")), bid_size=_f(q.get("bs")), ask_size=_f(q.get("as")),
-                quote_time=q.get("t"), last=(None if t.get("p") is None else _f(t.get("p"))),
+                quote_time=q.get("t"), trade_time=t.get("t"), last=(None if t.get("p") is None else _f(t.get("p"))),
                 iv=(None if snap.get("impliedVolatility") is None else _f(snap.get("impliedVolatility"))),
                 delta=(None if g.get("delta") is None else _f(g.get("delta"))), gamma=g.get("gamma"), theta=g.get("theta"),
                 vega=g.get("vega"), volume=_f(bar.get("v")), oi=None, source=source_tag())
@@ -166,15 +181,65 @@ def snapshots(symbols, opener=None):
     return out
 
 
+def stock_snapshot(symbol, opener=None):
+    """Raw stock snapshot: {latestTrade: {p, t}, latestQuote: {bp, ap, t}, dailyBar: {o, h, l, c, v, t}, ...} (IEX on the free plan)."""
+    feed = (os.environ.get("ALPACA_STOCK_FEED") or "iex").strip().lower()
+    return _get(f"/v2/stocks/{urllib.parse.quote(symbol)}/snapshot", dict(feed=feed), opener=opener)
+
+
 def stock_last(symbol, opener=None):
     """Last trade price of a stock/ETF from Alpaca's stock snapshot (IEX feed on the free plan)."""
-    feed = (os.environ.get("ALPACA_STOCK_FEED") or "iex").strip().lower()
-    js = _get(f"/v2/stocks/{urllib.parse.quote(symbol)}/snapshot", dict(feed=feed), opener=opener)
+    js = stock_snapshot(symbol, opener=opener)
     for path in (("latestTrade", "p"), ("minuteBar", "c"), ("dailyBar", "c"), ("prevDailyBar", "c")):
         v = (js.get(path[0]) or {}).get(path[1])
         if v:
             return float(v)
     raise AlpacaError(f"Alpaca stock snapshot for {symbol} had no price")
+
+
+def stock_snapshots(symbols, opener=None):
+    """{SYMBOL: raw snapshot} for several stocks/ETFs in one call (IEX on the free plan)."""
+    feed = (os.environ.get("ALPACA_STOCK_FEED") or "iex").strip().lower()
+    syms = [x.strip().upper() for x in symbols if x and x.strip()]
+    out = {}
+    for i in range(0, len(syms), 100):
+        js = _get("/v2/stocks/snapshots", dict(symbols=",".join(syms[i:i + 100]), feed=feed), opener=opener)
+        for k, v in (js or {}).items():
+            if isinstance(v, dict):
+                out[k.upper()] = v
+    return out
+
+
+def stock_bars(symbol, timeframe, start_utc, end_utc=None, opener=None):
+    """Consolidated (SIP) bars, unadjusted: [{t (UTC string), open, high, low, close, volume, vwap}]. timeframe: '1Min',
+    '5Min', '15Min', '1Hour', '1Day', '1Week', '1Month'. The free plan serves SIP data only when it is more than
+    15 minutes old, so the end is capped at now - 16 minutes."""
+    cap = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=16)
+    end_utc = min(end_utc or cap, cap)
+    out, token = [], None
+    for _ in range(50):
+        params = dict(timeframe=timeframe, start=start_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), end=end_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                      feed="sip", adjustment="raw", limit=10000, page_token=token)
+        js = _get(f"/v2/stocks/{urllib.parse.quote(symbol)}/bars", params, opener=opener)
+        for b in js.get("bars") or []:
+            out.append(dict(t=str(b["t"]), open=_f(b.get("o")), high=_f(b.get("h")), low=_f(b.get("l")), close=_f(b.get("c")),
+                            volume=_f(b.get("v")), vwap=_f(b.get("vw"))))
+        token = js.get("next_page_token")
+        if not token:
+            break
+    return out
+
+
+def stock_daily_bars(symbol, start, end, opener=None):
+    """Consolidated (SIP) daily bars [{date, open, high, low, close, volume}] for start..end inclusive, unadjusted."""
+    s = start if isinstance(start, dt.date) else dt.date.fromisoformat(str(start)[:10])
+    s_utc = dt.datetime.combine(s, dt.time(0), dt.timezone.utc)
+    e_utc = None
+    if end is not None:
+        e = end if isinstance(end, dt.date) else dt.date.fromisoformat(str(end)[:10])
+        e_utc = dt.datetime.combine(e + dt.timedelta(days=1), dt.time(0), dt.timezone.utc)
+    return [dict(date=dt.date.fromisoformat(b["t"][:10]), open=b["open"], high=b["high"], low=b["low"], close=b["close"],
+                 volume=b["volume"]) for b in stock_bars(symbol, "1Day", s_utc, e_utc, opener=opener)]
 
 
 def daily_bar_close(occ, day, opener=None):
