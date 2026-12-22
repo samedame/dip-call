@@ -12,3 +12,22 @@
 7. **Calendar:** `bot/nyse.py` lists holidays through 2027 (the 2027 early close is a best estimate). The bot raises a clear error after 31 Dec 2027.
 
 Rollback: delete the two scheduler jobs and disable the workflow. Nothing else depends on this repo.
+
+## Option data: Alpaca (since 2026-12-09)
+
+The Cboe delayed chain stopped answering automated requests around 2026-11-23 (cdn.cboe.com now redirects to a host that
+returns a Cloudflare 403), and every exit since then went unpriced. The bot now reads option chains from Alpaca's free
+market-data plan first and falls back to Cboe.
+
+1. Create a free Alpaca paper account (no deposit) and generate API keys (Paper Trading view, API Keys box).
+2. Add two repository secrets: `ALPACA_API_KEY_ID` and `ALPACA_API_SECRET_KEY`.
+3. Optional repository variable `ALPACA_OPTIONS_FEED`: `indicative` (default, free) or `opra` (paid plan only).
+4. Run the workflow with mode `ping`: the Discord line should read `Alpaca OK: ... calls in the next 10 days`.
+
+Free-plan caveat: indicative bid/ask are derived from OPRA, not actual exchange quotes. Every ledger row records the
+source (`alpaca-indicative`, `cboe-delayed` or `tradier`) so the paper results can be split by source later.
+
+Missed exits: a due position is now always handled. With no chain, the bot asks Alpaca for that one contract; if the
+contract already expired it settles at Alpaca's historical close on the planned exit date (a trade price, labelled
+`late-settle`), or at intrinsic value at expiry if no price exists; otherwise it keeps the position and posts
+"EXIT NOT PRICED". The three positions opened on 2026-11-19 (K1, K2, S1) settle this way on the next alert run.

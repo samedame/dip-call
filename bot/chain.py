@@ -1,9 +1,80 @@
-"""Option quotes: Cboe delayed chain (free, ~15 minutes late) for contract selection; optional Tradier for a live bid/ask of the picked contract."""
+"""Option quotes for contract selection and exits.
+
+Order of sources (fetch_chain):
+  1. Alpaca free market data (ALPACA_API_KEY_ID / ALPACA_API_SECRET_KEY): indicative bid/ask plus greeks. Indicative quotes are
+     derived from OPRA, not actual exchange quotes, so every row carries source="alpaca-indicative".
+  2. Cboe delayed chain (free, ~15 minutes late). Since about 2026-11-23 cdn.cboe.com redirects to a host that answers
+     automated clients with a Cloudflare 403, so this is kept only in case it comes back.
+Optional Tradier (TRADIER_TOKEN) still overrides the bid/ask of the picked contract when it answers.
+"""
 import datetime as dt
 import re
 import requests
 
+from . import alpaca_options as alp
+
 CBOE = "https://cdn.cboe.com/api/global/delayed_quotes/options/{}.json"
+CHAIN_DAYS = 45   # rules use at most 10 sessions to expiry; open positions expire within ~3 weeks
+
+
+def _alpaca_spot(root):
+    try:
+        return alp.stock_last(root)
+    except Exception:  # noqa: BLE001 - fall back to Yahoo's last price
+        from . import data
+        return data.last_level(root)
+
+
+def fetch_alpaca(root="SPY", today=None):
+    """-> (spot, rows) in the same row format as parse_cboe, from Alpaca's option snapshots."""
+    today = today or dt.date.today()
+    rows = []
+    for r in alp.chain(root, exp_gte=today, exp_lte=today + dt.timedelta(days=CHAIN_DAYS)):
+        if r["root"] != root:
+            continue
+        rows.append(dict(occ=r["occ"], exp=r["exp"], cp=r["cp"], K=r["K"], bid=r["bid"], ask=r["ask"], iv=r["iv"] or 0.0,
+                         delta=(r["delta"] if r["delta"] is not None else 0.0), oi=0.0, vol=r["volume"], source=r["source"]))
+    if not rows:
+        raise RuntimeError(f"Alpaca returned no {root} contracts")
+    return float(_alpaca_spot(root)), rows
+
+
+def fetch_chain(root="SPY"):
+    """Alpaca first (if keys are set), then Cboe. Raises RuntimeError naming every failure."""
+    errs = []
+    if alp.have_keys():
+        try:
+            return fetch_alpaca(root)
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"Alpaca: {e}")
+    else:
+        errs.append("Alpaca: no keys set")
+    try:
+        return fetch_cboe(root)
+    except Exception as e:  # noqa: BLE001
+        errs.append(str(e))
+    raise RuntimeError("; ".join(errs))
+
+
+def quote_contract(occ):
+    """Current bid/ask for one contract from Alpaca, as a chain row, or None."""
+    if not alp.have_keys():
+        return None
+    r = alp.snapshots([occ]).get(occ)
+    if not r:
+        return None
+    return dict(occ=occ, exp=r["exp"], cp=r["cp"], K=r["K"], bid=r["bid"], ask=r["ask"], iv=r["iv"] or 0.0,
+                delta=r["delta"] or 0.0, oi=0.0, vol=r["volume"], source=r["source"])
+
+
+def settle_close(occ, day):
+    """Historical closing trade price of a contract on `day` from Alpaca, or None."""
+    if not alp.have_keys():
+        return None
+    try:
+        return alp.daily_bar_close(occ, day)
+    except Exception:  # noqa: BLE001
+        return None
 _OCC = re.compile(r"^SPY(\d{6})([CP])(\d{8})$")
 
 
