@@ -163,5 +163,5 @@ def test_ping_posts_once_and_writes_nothing(tmp_path, chain_rows, monkeypatch, c
     monkeypatch.setattr(n.requests, "post", lambda url, json=None, timeout=None: sent.append(json["content"]) or R())
     monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.test/hook")
     assert run.main(["ping", "--root", str(tmp_path)], svc=make_svc(et(2026, 11, 13, 12, 0), load_bars(), chain_rows)) == 0
-    assert len(sent) == 1 and "ping" in sent[0] and "Cboe chain: OK" in sent[0] and "13:50 MT" in sent[0]
+    assert len(sent) == 1 and "ping" in sent[0] and "Option chain: OK" in sent[0] and "13:50 MT" in sent[0]
     assert not os.path.exists(os.path.join(str(tmp_path), "state", "state.json")) and not os.path.exists(os.path.join(str(tmp_path), "ledger", "trades.csv"))

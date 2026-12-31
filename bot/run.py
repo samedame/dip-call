@@ -37,8 +37,10 @@ class Services:
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(ET)
     bars: Callable[[], dict] = lambda: data.fetch_bars("SPY", "5y")
     vols: Callable[[], dict] = data.fetch_vols
-    chain: Callable[[], tuple] = lambda: chainmod.fetch_cboe("SPY")
+    chain: Callable[[], tuple] = lambda: chainmod.fetch_chain("SPY")
     tradier: Optional[Callable[[str], Optional[dict]]] = None     # occ -> dict(bid, ask) or None
+    quote: Callable[[str], Optional[dict]] = chainmod.quote_contract        # occ -> chain row or None (Alpaca)
+    settle: Callable[[str, dt.date], Optional[float]] = chainmod.settle_close  # (occ, day) -> historical close or None
 
 
 def _fmt_d(d):
@@ -64,7 +66,7 @@ def _quote(svc, cfg, row):
                 return q["bid"], q["ask"], "tradier"
         except Exception:  # noqa: BLE001
             pass
-    return row["bid"], row["ask"], "cboe-delayed"
+    return row["bid"], row["ask"], row.get("source", "cboe-delayed")
 
 
 def _model_ask(spot, row, today, vols):
@@ -90,9 +92,13 @@ def _latest(bars, today):
     return ind, {k: bool(v[-1]) for k, v in sig.items()}, now
 
 
-def _close_position(state, root, pos, rule, row_or_none, svc, cfg, today, spot_out):
+def _close_position(state, root, pos, rule, row_or_none, svc, cfg, today, spot_out, override=None):
+    """override = (price, source, exit_date) settles without a live quote (missed exits on expired contracts)."""
     n = pos["contracts"]
-    if row_or_none is not None:
+    exit_day = today
+    if override is not None:
+        bid, src, exit_day = override
+    elif row_or_none is not None:
         bid, ask, src = _quote(svc, cfg, row_or_none)
     else:
         bid, src = 0.0, "no-quote"
@@ -100,11 +106,38 @@ def _close_position(state, root, pos, rule, row_or_none, svc, cfg, today, spot_o
     pnl = proceeds - pos["cost"]
     eq_after = pos["equity_before"] + pnl
     state["equity"][rule.id] = eq_after
-    trade = dict(pos, exit_date=str(today), late=int(str(today) > pos["exit_date_plan"]), bid_out=round(bid, 4), spot_out=round(spot_out, 2), source_out=src,
+    trade = dict(pos, exit_date=str(exit_day), late=int(str(today) > pos["exit_date_plan"]), bid_out=round(bid, 4), spot_out=round(spot_out, 2), source_out=src,
                  proceeds=round(proceeds, 2), pnl=round(pnl, 2), ret=round(proceeds / pos["cost"] - 1, 4) if pos["cost"] else 0.0, equity_after=round(eq_after, 2))
     if not cfg.dry:
         ledger.append_trade(cfg.root, trade)
     return trade
+
+
+def _bar_close(bars, day):
+    for d, c in zip(bars["date"], bars["c"]):
+        if d == day:
+            return float(c)
+    return None
+
+
+def _settle_expired(pos, svc, bars):
+    """Price a position whose contract expired before its exit could be quoted.
+    1. Alpaca historical close of the contract on the planned exit date (a trade price, labelled as such).
+    2. Otherwise intrinsic value at expiry from SPY's close that day (0 if out of the money).
+    Returns (price, source, settle_date, spot)."""
+    plan = dt.date.fromisoformat(pos["exit_date_plan"])
+    exp = dt.date.fromisoformat(pos["expiry"])
+    px = None
+    try:
+        px = svc.settle(pos["occ"], plan)
+    except Exception:  # noqa: BLE001
+        px = None
+    if px is not None:
+        return px, f"late-settle: Alpaca close on planned exit {plan}", plan, _bar_close(bars, plan) or 0.0
+    spot = _bar_close(bars, exp)
+    if spot is None:
+        return None
+    return max(0.0, spot - float(pos["strike"])), f"late-settle: intrinsic at expiry {exp} (SPY {spot:.2f})", exp, spot
 
 
 def run_alert(svc, cfg):
@@ -137,9 +170,8 @@ def run_alert(svc, cfg):
         try:
             spot, rows = svc.chain()
         except Exception as e:  # noqa: BLE001
-            lines.append(f"Option chain unavailable ({e}). Signals below are unpriced; nothing was recorded.")
+            lines.append(f"⚠️ Option chain unavailable ({e}). New signals below are unpriced and not recorded; exits are priced contract by contract where possible.")
             need_chain = False
-            due = []
         try:
             vols = svc.vols()
         except Exception:  # noqa: BLE001
@@ -155,11 +187,30 @@ def run_alert(svc, cfg):
     # ---- exits first
     for rule, pos in due:
         row = next((r for r in rows if r["occ"] == pos["occ"]), None)
-        t = _close_position(state, cfg.root, pos, rule, row, svc, cfg, today, spot)
+        expired = dt.date.fromisoformat(pos["expiry"]) < today
+        if row is None and not expired:
+            try:
+                row = svc.quote(pos["occ"])
+            except Exception:  # noqa: BLE001
+                row = None
+        if row is not None:
+            t = _close_position(state, cfg.root, pos, rule, row, svc, cfg, today, spot)
+            how = f"at the bid {t['bid_out']:.2f} ({t['source_out']})"
+        elif expired:
+            st = _settle_expired(pos, svc, bars)
+            if st is None:
+                lines.append(f"⚠️ **EXIT NOT PRICED {rule.id}** {pos['occ']} expired {pos['expiry']} and no settlement price was found; position kept open. Check the data feeds.")
+                continue
+            px, src, day, spot_set = st
+            t = _close_position(state, cfg.root, pos, rule, None, svc, cfg, today, spot_set, override=(px, src, day))
+            how = f"settled at {px:.2f} ({src})"
+        else:
+            lines.append(f"⚠️ **EXIT NOT PRICED {rule.id}** {pos['contracts']}x {pos['occ']} was due {pos['exit_date_plan']} but no quote was available; position kept open and retried next run. If you hold it, sell it at the bid yourself.")
+            continue
         del state["positions"][rule.id]
-        lines.append(f"**SELL {rule.id}** {pos['contracts']}x {pos['occ']} at the bid {t['bid_out']:.2f} ({t['source_out']}); paper P&L {t['pnl']:+.2f} ({t['ret'] * 100:+.0f}%)" + (" [LATE exit]" if t["late"] else ""))
+        lines.append(f"**SELL {rule.id}** {pos['contracts']}x {pos['occ']} {how}; paper P&L {t['pnl']:+.2f} ({t['ret'] * 100:+.0f}%)" + (" [LATE exit]" if t["late"] else ""))
     # ---- entries
-    firing = [r for r in rules.RULES if sig[r.id] and r.id not in state["positions"]]
+    firing = [r for r in rules.RULES if sig[r.id] and r.id not in state["positions"]]  # positions kept after a failed exit block re-entry
     sug = sizing.suggested_fractions(firing, cfg.profile, cfg.sprint_fraction)
     for rule in firing:
         if not need_chain:
@@ -283,12 +334,13 @@ def run_ping(svc, cfg):
     from . import __version__
     now = svc.now()
     checks = []
-    for name, fn in (("Yahoo daily bars", lambda: svc.bars()["date"][-1]), ("Yahoo VIX", lambda: svc.vols()["v30"]), ("Cboe chain", lambda: len(svc.chain()[1]))):
+    for name, fn in (("Yahoo daily bars", lambda: svc.bars()["date"][-1]), ("Yahoo VIX", lambda: svc.vols()["v30"]), ("Option chain", lambda: (lambda rows: f"{len(rows)} contracts, source {rows[0].get('source', 'cboe-delayed')}")(svc.chain()[1]))):
         try:
             checks.append(f"{name}: OK ({fn()})")
         except Exception as e:  # noqa: BLE001
             checks.append(f"{name}: FAILED ({type(e).__name__})")
-    checks.append("Tradier: " + ("token set" + (f", env {cfg.tradier_env}" if cfg.tradier_env else "") if cfg.tradier_token else "no token (Cboe delayed quotes will be used)"))
+    checks.append(chainmod.alp.check("SPY"))
+    checks.append("Tradier: " + ("token set (optional override)" + (f", env {cfg.tradier_env}" if cfg.tradier_env else "") if cfg.tradier_token else "not used"))
     checks.append(f"profile {cfg.profile}, account ${cfg.account_equity:,.0f}, min points for real-money lines {cfg.min_points_real}")
     msg = f"**dip-call-bot v{__version__} ping** {now.strftime('%a %d %b %H:%M')} ET. " + " | ".join(checks) + " | Alerts post about 15:50 ET (13:50 MT) and 16:25 ET (14:25 MT) on trading days."
     print(msg)
